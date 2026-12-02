@@ -1,5 +1,8 @@
 """Plot Digitizer: extract x-y data from an image of a graph."""
  
+import csv
+import io
+ 
 import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw
@@ -236,6 +239,60 @@ def draw_markers(image, calib_pixels, datasets):
     return marked
  
  
+def build_csv(datasets, calib_pixels, axis_values, log_x, log_y, x_label, y_label):
+    """Build the CSV text in the layout the handout asks for.
+ 
+    Row 1 has each dataset's name, row 2 has the axis labels, and the
+    remaining rows hold the x, y values. Each dataset uses two columns.
+ 
+    Parameters
+    ----------
+    datasets : list of dict
+        The datasets, each with a "name" and a list of pixel "points".
+    calib_pixels, axis_values, log_x, log_y
+        The calibration, passed on to ``pixel_to_data``.
+    x_label, y_label : str
+        The names of the x and y axes.
+ 
+    Returns
+    -------
+    str
+        The contents of the CSV file.
+    """
+    # Convert every dataset's pixel clicks into (x, y) values.
+    columns = []
+    for dataset in datasets:
+        values = [pixel_to_data(p, calib_pixels, axis_values, log_x, log_y)
+                  for p in dataset["points"]]
+        columns.append(values)
+ 
+    rows = []
+    name_row = []
+    label_row = []
+    for dataset in datasets:
+        name_row += [dataset["name"], ""]   # the name sits above the x column
+        label_row += [x_label, y_label]
+    rows.append(name_row)
+    rows.append(label_row)
+ 
+    # Datasets can have different numbers of points: the longest one
+    # decides how many rows we need, and shorter ones get blank cells.
+    longest = max(len(values) for values in columns)
+    for i in range(longest):
+        row = []
+        for values in columns:
+            if i < len(values):
+                x, y = values[i]
+                row += [f"{x:.6g}", f"{y:.6g}"]
+            else:
+                row += ["", ""]
+        rows.append(row)
+ 
+    text = io.StringIO()
+    csv.writer(text, lineterminator="\n").writerows(rows)
+    return text.getvalue()
+ 
+ 
 # ---------- Setup ----------
 init_state()
  
@@ -314,6 +371,29 @@ col_a.button("↶ Undo point", on_click=undo_point, use_container_width=True,
 col_b.button("🗑 Delete", on_click=delete_dataset, use_container_width=True,
              help="Delete this whole dataset")
  
+# ---------- Sidebar: Step 4 (export) ----------
+st.sidebar.divider()
+st.sidebar.markdown("**Step 4:** Name the axes and download")
+x_label = st.sidebar.text_input("X-axis name", value="x").strip() or "x"
+y_label = st.sidebar.text_input("Y-axis name", value="y").strip() or "y"
+ 
+# Only datasets that have points go into the file.
+filled = [d for d in datasets if d["points"]]
+if calibrated and filled:
+    csv_text = build_csv(filled, st.session_state.calib_pixels, axis_values,
+                         log_x, log_y, x_label, y_label)
+    st.sidebar.download_button(
+        "⬇ Download CSV",
+        data=csv_text,
+        file_name="digitized_data.csv",
+        mime="text/csv",
+        type="primary",
+        use_container_width=True,
+    )
+else:
+    st.sidebar.button("⬇ Download CSV", disabled=True, use_container_width=True,
+                      help="Calibrate the axes and click some points first.")
+ 
 # ---------- Main area ----------
 if step is not None:
     number = CALIBRATION_STEPS.index(step) + 1
@@ -350,9 +430,13 @@ if calibrated:
     for number, point in enumerate(active["points"], start=1):
         x, y = pixel_to_data(point, st.session_state.calib_pixels, axis_values,
                              log_x, log_y)
-        rows.append({"#": number, "x": x, "y": y})
+        rows.append({"#": number, x_label: x, y_label: y})
     if rows:
         st.dataframe(rows, hide_index=True)
     else:
         st.caption("No points yet. Click on the graph to add some.")
+ 
+    if filled:
+        with st.expander("Preview the CSV file"):
+            st.code(csv_text, language=None)
  
