@@ -4,6 +4,7 @@ import csv
 import io
  
 import numpy as np
+import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw
 from streamlit_image_coordinates import streamlit_image_coordinates
@@ -93,6 +94,7 @@ def add_dataset():
         "name": f"Dataset {new_id}",
         "color": DATASET_COLORS[(new_id - 1) % len(DATASET_COLORS)],
         "points": [],  # pixel positions (column, row) of each click
+        "version": 0,  # goes up by 1 every time the points change
     })
     st.session_state.active = len(st.session_state.datasets) - 1
  
@@ -102,6 +104,7 @@ def undo_point():
     points = st.session_state.datasets[st.session_state.active]["points"]
     if points:
         points.pop()
+        st.session_state.datasets[st.session_state.active]["version"] += 1
  
  
 def delete_dataset():
@@ -188,6 +191,39 @@ def pixel_to_data(point, calib_pixels, axis_values, log_x, log_y):
     x = to_data_value(axis_values["x0"], axis_values["x1"], a, log_x)
     y = to_data_value(axis_values["y0"], axis_values["y1"], b, log_y)
     return float(x), float(y)
+ 
+ 
+def to_fraction(start, end, value, is_log):
+    """Do the opposite of ``to_data_value``: how far along the axis is ``value``?
+ 
+    Returns
+    -------
+    float
+        0 at the origin's value, 1 at the tick's value.
+    """
+    if is_log:
+        return (np.log10(value) - np.log10(start)) / (np.log10(end) - np.log10(start))
+    return (value - start) / (end - start)
+ 
+ 
+def data_to_pixel(x, y, calib_pixels, axis_values, log_x, log_y):
+    """Convert graph (x, y) values back into a pixel position on the image.
+ 
+    This is ``pixel_to_data`` run backwards: find how far along each axis
+    the values are (a and b), then walk that far along the axis arrows.
+ 
+    Returns
+    -------
+    tuple of float
+        The pixel position (column, row).
+    """
+    origin = np.array(calib_pixels["origin"])
+    x_arrow = np.array(calib_pixels["x_axis"]) - origin
+    y_arrow = np.array(calib_pixels["y_axis"]) - origin
+    a = to_fraction(axis_values["x0"], axis_values["x1"], x, log_x)
+    b = to_fraction(axis_values["y0"], axis_values["y1"], y, log_y)
+    px, py = origin + a * x_arrow + b * y_arrow
+    return float(px), float(py)
  
  
 def calibration_problem(calib_pixels, axis_values, log_x, log_y):
@@ -421,20 +457,51 @@ if click is not None and click != st.session_state.last_click:
         st.rerun()  # run again right away so the new marker appears
     elif calibrated:
         active["points"].append(point)
+        active["version"] += 1
         st.rerun()
  
-# ---------- Points table ----------
+# ---------- Points table (editable) ----------
 if calibrated:
     st.markdown(f"#### Points in {active['name']}")
-    rows = []
-    for number, point in enumerate(active["points"], start=1):
-        x, y = pixel_to_data(point, st.session_state.calib_pixels, axis_values,
-                             log_x, log_y)
-        rows.append({"#": number, x_label: x, y_label: y})
-    if rows:
-        st.dataframe(rows, hide_index=True)
-    else:
-        st.caption("No points yet. Click on the graph to add some.")
+    st.caption("Edit a number to move its point. Select a row and press "
+               "Delete to remove it, or add a row at the bottom.")
+ 
+    values = [pixel_to_data(p, st.session_state.calib_pixels, axis_values,
+                            log_x, log_y) for p in active["points"]]
+    table = pd.DataFrame(values, columns=["x", "y"])
+ 
+    edited = st.data_editor(
+        table,
+        num_rows="dynamic",  # lets the user add and delete rows
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "x": st.column_config.NumberColumn(x_label, format="%.6g"),
+            "y": st.column_config.NumberColumn(y_label, format="%.6g"),
+        },
+        # A new key whenever the points change makes the table start fresh.
+        key=f"editor_{active['id']}_{active['version']}",
+    )
+ 
+    # Ignore rows that are completely empty (e.g. an extra row the user
+    # added but never typed in), then only act once every remaining row is
+    # filled in and something actually changed.
+    edited = edited.dropna(how="all")
+    complete = not edited.isna().any().any()
+    changed = len(edited) != len(table) or not np.allclose(
+        edited.to_numpy(dtype=float), table.to_numpy(dtype=float))
+    bad_log = (log_x and (edited["x"] <= 0).any()) or (log_y and (edited["y"] <= 0).any())
+ 
+    if complete and changed and bad_log:
+        st.warning("Values on a log axis must be greater than 0.")
+    elif complete and changed:
+        active["points"] = [
+            data_to_pixel(row.x, row.y, st.session_state.calib_pixels,
+                          axis_values, log_x, log_y)
+            for row in edited.itertuples()
+        ]
+        active["version"] += 1
+        st.rerun()
  
     if filled:
         with st.expander("Preview the CSV file"):
