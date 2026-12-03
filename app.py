@@ -2,6 +2,7 @@
  
 import csv
 import io
+from pathlib import Path
  
 import numpy as np
 import pandas as pd
@@ -20,6 +21,8 @@ CALIBRATION_PROMPTS = {
 }
 CALIBRATION_LABELS = {"origin": "O", "x_axis": "X", "y_axis": "Y"}
 CALIBRATION_COLOR = (220, 20, 60)  # crimson red
+ 
+ZOOM_LEVELS = [1, 1.5, 2, 3, 4]
  
 # One colour per dataset (hex codes). Dataset 1 gets the first, and so on.
 DATASET_COLORS = [
@@ -72,6 +75,8 @@ def init_state():
         "datasets": [],        # list of dicts: {"id", "name", "color", "points"}
         "next_id": 1,          # id for the next dataset we create
         "active": 0,           # index of the dataset that clicks go into
+        # Text in the calibration boxes (text, so "1e5" can be typed):
+        "x0": "0", "y0": "0", "x1": "10", "y1": "10",
     }
     for name, value in defaults.items():
         if name not in st.session_state:
@@ -83,6 +88,38 @@ def init_state():
 def reset_calibration():
     """Forget the calibration clicks so the user can redo them."""
     st.session_state.calib_pixels = {}
+ 
+ 
+def reset_datasets():
+    """Remove all datasets and start again with one empty dataset."""
+    st.session_state.datasets = []
+    st.session_state.next_id = 1
+    add_dataset()
+ 
+ 
+def use_log_friendly_origin(axis):
+    """When a log axis is switched on, change an origin value of 0 to 1.
+ 
+    log10(0) doesn't exist, and log plots usually start at 1 (or 0.1, 10...).
+    """
+    key = f"{axis}0"
+    if st.session_state[f"log_{axis}"] and st.session_state[key].strip() in ("0", ""):
+        st.session_state[key] = "1"
+ 
+ 
+def parse_number(text):
+    """Turn typed text like "25", "-3.5" or "1e5" into a float.
+ 
+    Returns
+    -------
+    float or None
+        The number, or None if the text isn't a valid number.
+    """
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if np.isfinite(value) else None
  
  
 def add_dataset():
@@ -234,6 +271,11 @@ def calibration_problem(calib_pixels, axis_values, log_x, log_y):
     str or None
         A message explaining what is wrong, or None if everything is OK.
     """
+    names = {"x0": "Origin x", "y0": "Origin y",
+             "x1": "x at the X tick", "y1": "y at the Y tick"}
+    for key, value in axis_values.items():
+        if value is None:
+            return f"“{names[key]}” isn't a number. Type something like 10, 0.5 or 1e5."
     if axis_values["x0"] == axis_values["x1"]:
         return "The origin and x-axis tick need different x values."
     if axis_values["y0"] == axis_values["y1"]:
@@ -253,13 +295,67 @@ def calibration_problem(calib_pixels, axis_values, log_x, log_y):
     return None
  
  
-def draw_markers(image, calib_pixels, datasets):
-    """Return a copy of the image with calibration and data points drawn on it."""
-    marked = image.copy()
-    draw = ImageDraw.Draw(marked)
+def zoom_view(image_size, zoom, pan_x, pan_y):
+    """Work out which part of the image to show when zoomed in.
+ 
+    Parameters
+    ----------
+    image_size : tuple of int
+        The full image's (width, height).
+    zoom : float
+        1 shows the whole image, 2 shows half the width and height, etc.
+    pan_x, pan_y : float
+        0 to 100: where the visible window sits (0 = left/top edge,
+        100 = right/bottom edge).
+ 
+    Returns
+    -------
+    tuple of float
+        (left, top, width, height) of the visible window, in image pixels.
+    """
+    width, height = image_size
+    view_w, view_h = width / zoom, height / zoom
+    left = (width - view_w) * pan_x / 100
+    top = (height - view_h) * pan_y / 100
+    return left, top, view_w, view_h
+ 
+ 
+def draw_markers(image, view, calib_pixels, datasets):
+    """Crop the image to the zoom window and draw all the markers on it.
+ 
+    The cropped part is enlarged back to the full image size, so zooming
+    makes the plot bigger while the markers stay a comfortable size.
+ 
+    Parameters
+    ----------
+    image : PIL.Image.Image
+        The full uploaded image.
+    view : tuple of float
+        (left, top, width, height) from ``zoom_view``.
+    calib_pixels : dict
+        Calibration clicks, in full-image pixels.
+    datasets : list of dict
+        The datasets, with points in full-image pixels.
+ 
+    Returns
+    -------
+    PIL.Image.Image
+        The picture to show on screen.
+    """
+    left, top, view_w, view_h = view
+    shown = image.crop((left, top, left + view_w, top + view_h))
+    shown = shown.resize(image.size, Image.Resampling.LANCZOS)
+    scale = image.width / view_w
+ 
+    def on_screen(px, py):
+        """Convert a full-image pixel into a pixel on the zoomed picture."""
+        return (px - left) * scale, (py - top) * scale
+ 
+    draw = ImageDraw.Draw(shown)
     size = max(6, min(image.size) // 60)  # marker size scales with the image
  
-    for step, (px, py) in calib_pixels.items():
+    for step, point in calib_pixels.items():
+        px, py = on_screen(*point)
         # A crosshair: one horizontal and one vertical line through the click.
         draw.line([(px - size, py), (px + size, py)], fill=CALIBRATION_COLOR, width=2)
         draw.line([(px, py - size), (px, py + size)], fill=CALIBRATION_COLOR, width=2)
@@ -268,11 +364,12 @@ def draw_markers(image, calib_pixels, datasets):
  
     r = max(4, size * 2 // 3)  # radius of each data point
     for dataset in datasets:
-        for px, py in dataset["points"]:
+        for point in dataset["points"]:
+            px, py = on_screen(*point)
             # A black ring around a coloured centre stands out on any plot.
             draw.ellipse([(px - r, py - r), (px + r, py + r)],
                          fill=dataset["color"], outline="black", width=2)
-    return marked
+    return shown
  
  
 def build_csv(datasets, calib_pixels, axis_values, log_x, log_y, x_label, y_label):
@@ -334,45 +431,72 @@ init_state()
  
 # ---------- Sidebar: Step 1 (upload) ----------
 st.sidebar.title("📈 Plot Digitizer")
-st.sidebar.markdown("**Step 1:** Upload an image of a graph")
+st.sidebar.caption("Turn a picture of a graph back into numbers.")
  
 uploaded_file = st.sidebar.file_uploader(
-    "Choose an image",
+    "**1 · Upload an image of a graph**",
     type=["png", "jpg", "jpeg", "gif", "tif", "tiff"],
 )
  
 if uploaded_file is None:
-    st.title("Plot Digitizer")
-    st.info("👈 Start by uploading an image of a graph in the sidebar.")
+    # Welcome screen: explain the whole process before anything else.
+    st.title("📈 Plot Digitizer")
+    st.markdown("Extract the **x-y data** from an image of a graph, such as a "
+                "scanned textbook figure or a screenshot from a paper, and "
+                "download it as a CSV file.")
+    st.info("👈 **Start by uploading an image** (PNG, JPG, GIF or TIFF) "
+            "in the sidebar.")
+ 
+    st.subheader("How it works")
+    steps = [
+        ("1️⃣ Upload", "Any PNG, JPG, GIF or TIFF image, in colour or greyscale."),
+        ("2️⃣ Calibrate", "Click the origin, a tick on the x-axis and a tick on "
+                         "the y-axis, then type their real values. Log axes and "
+                         "slightly rotated scans are supported."),
+        ("3️⃣ Digitize", "Click points along each line. Use a separate dataset "
+                        "for each line; each one gets its own colour."),
+        ("4️⃣ Export", "Name your axes, check the table and download a CSV."),
+    ]
+    for column, (title, text) in zip(st.columns(4), steps):
+        with column.container(border=True):
+            st.markdown(f"**{title}**")
+            st.caption(text)
+    st.caption("💡 Tip: use the zoom controls above the image to click "
+               "points more precisely.")
     st.stop()
  
-# A different file means the old calibration no longer applies.
+# A different file means the old calibration and points no longer apply.
 if uploaded_file.file_id != st.session_state.image_id:
     st.session_state.image_id = uploaded_file.file_id
     reset_calibration()
+    reset_datasets()
  
 image = load_image(uploaded_file)
  
 # ---------- Sidebar: Step 2 (calibrate) ----------
 st.sidebar.divider()
-st.sidebar.markdown("**Step 2:** Calibrate the axes")
- 
-col_a, col_b = st.sidebar.columns(2)
-log_x = col_a.checkbox("Log x-axis")
-log_y = col_b.checkbox("Log y-axis")
- 
-st.sidebar.caption("Type the real values at the points you click:")
-col_a, col_b = st.sidebar.columns(2)
-axis_values = {
-    "x0": col_a.number_input("Origin x", value=1.0 if log_x else 0.0, format="%g"),
-    "y0": col_b.number_input("Origin y", value=1.0 if log_y else 0.0, format="%g"),
-    "x1": col_a.number_input("X-axis tick x", value=10.0, format="%g"),
-    "y1": col_b.number_input("Y-axis tick y", value=10.0, format="%g"),
-}
- 
-st.sidebar.button("↺ Redo calibration clicks", on_click=reset_calibration)
- 
 step = next_calibration_step()
+st.sidebar.markdown("**2 · Calibrate the axes**" + (" ✅" if step is None else ""))
+ 
+col_a, col_b = st.sidebar.columns(2)
+log_x = col_a.checkbox("Log x-axis", key="log_x", on_change=use_log_friendly_origin,
+                       args=("x",), help="Tick if the x-axis goes 1, 10, 100, ...")
+log_y = col_b.checkbox("Log y-axis", key="log_y", on_change=use_log_friendly_origin,
+                       args=("y",), help="Tick if the y-axis goes 1, 10, 100, ...")
+ 
+st.sidebar.caption("Real values at your three clicks (1e5 = 100000):")
+col_a, col_b = st.sidebar.columns(2)
+axis_text = {
+    "x0": col_a.text_input("Origin x", key="x0"),
+    "y0": col_b.text_input("Origin y", key="y0"),
+    "x1": col_a.text_input("x at the X tick", key="x1"),
+    "y1": col_b.text_input("y at the Y tick", key="y1"),
+}
+axis_values = {name: parse_number(text) for name, text in axis_text.items()}
+ 
+st.sidebar.button("↺ Redo calibration clicks", on_click=reset_calibration,
+                  use_container_width=True)
+ 
 problem = None
 if step is None:
     problem = calibration_problem(st.session_state.calib_pixels, axis_values,
@@ -381,9 +505,10 @@ calibrated = step is None and problem is None
  
 # ---------- Sidebar: Step 3 (datasets) ----------
 st.sidebar.divider()
-st.sidebar.markdown("**Step 3:** Click the data points")
- 
 datasets = st.session_state.datasets
+total_points = sum(len(d["points"]) for d in datasets)
+st.sidebar.markdown("**3 · Click the data points**" + (" ✅" if total_points else ""))
+ 
 choice = st.sidebar.selectbox(
     "Adding points to",
     options=list(range(len(datasets))),
@@ -409,19 +534,21 @@ col_b.button("🗑 Delete", on_click=delete_dataset, use_container_width=True,
  
 # ---------- Sidebar: Step 4 (export) ----------
 st.sidebar.divider()
-st.sidebar.markdown("**Step 4:** Name the axes and download")
-x_label = st.sidebar.text_input("X-axis name", value="x").strip() or "x"
-y_label = st.sidebar.text_input("Y-axis name", value="y").strip() or "y"
+st.sidebar.markdown("**4 · Name the axes and download**")
+col_a, col_b = st.sidebar.columns(2)
+x_label = col_a.text_input("X-axis name", value="x").strip() or "x"
+y_label = col_b.text_input("Y-axis name", value="y").strip() or "y"
  
 # Only datasets that have points go into the file.
 filled = [d for d in datasets if d["points"]]
+csv_text = None
 if calibrated and filled:
     csv_text = build_csv(filled, st.session_state.calib_pixels, axis_values,
                          log_x, log_y, x_label, y_label)
     st.sidebar.download_button(
         "⬇ Download CSV",
         data=csv_text,
-        file_name="digitized_data.csv",
+        file_name=f"{Path(uploaded_file.name).stem}_data.csv",
         mime="text/csv",
         type="primary",
         use_container_width=True,
@@ -430,27 +557,40 @@ else:
     st.sidebar.button("⬇ Download CSV", disabled=True, use_container_width=True,
                       help="Calibrate the axes and click some points first.")
  
-# ---------- Main area ----------
+# ---------- Main area: header and instructions ----------
+st.markdown(f"### {uploaded_file.name}")
+st.caption(f"{image.width} × {image.height} pixels")
+ 
 if step is not None:
     number = CALIBRATION_STEPS.index(step) + 1
-    st.info(f"**Calibration {number}/3:** {CALIBRATION_PROMPTS[step]}")
+    st.info(f"**Calibration {number} of 3:** {CALIBRATION_PROMPTS[step]}", icon="🎯")
 elif problem:
-    st.error(problem)
+    st.error(problem, icon="⚠️")
 else:
-    st.success(f"✅ Calibrated! Click points on the graph to add them to "
-               f"**{active['name']}**.")
+    st.success(f"Calibrated! Now click points on the graph to add them to "
+               f"**{active['name']}**.", icon="✅")
  
-marked_image = draw_markers(image, st.session_state.calib_pixels, datasets)
-click = streamlit_image_coordinates(marked_image, key="plot", width="content",
+# ---------- Main area: zoom controls ----------
+col_zoom, col_x, col_y = st.columns([1, 2, 2])
+zoom = col_zoom.select_slider("🔍 Zoom", options=ZOOM_LEVELS, value=1,
+                              format_func=lambda z: f"{z}×")
+pan_x = col_x.slider("↔ Move left / right", 0, 100, 50, disabled=zoom == 1)
+pan_y = col_y.slider("↕ Move up / down", 0, 100, 50, disabled=zoom == 1)
+view = zoom_view(image.size, zoom, pan_x, pan_y)
+ 
+# ---------- Main area: the clickable image ----------
+shown_image = draw_markers(image, view, st.session_state.calib_pixels, datasets)
+click = streamlit_image_coordinates(shown_image, key="plot", width="content",
                                     cursor="crosshair")
  
 # The component keeps returning the *last* click on every rerun,
 # so we only act when it's a click we haven't handled yet.
 if click is not None and click != st.session_state.last_click:
     st.session_state.last_click = click
-    # The image may be shown smaller than its real size: scale back up.
-    scale = image.width / click["width"]
-    point = (click["x"] * scale, click["y"] * scale)
+    # Undo the screen shrinking and the zoom to get full-image pixels.
+    left, top, view_w, view_h = view
+    point = (left + click["x"] * view_w / click["width"],
+             top + click["y"] * view_h / click["height"])
  
     if step is not None:
         st.session_state.calib_pixels[step] = point
@@ -460,11 +600,19 @@ if click is not None and click != st.session_state.last_click:
         active["version"] += 1
         st.rerun()
  
-# ---------- Points table (editable) ----------
+# ---------- Main area: datasets and the editable table ----------
 if calibrated:
-    st.markdown(f"#### Points in {active['name']}")
-    st.caption("Edit a number to move its point. Select a row and press "
-               "Delete to remove it, or add a row at the bottom.")
+    legend = "  ·  ".join(
+        f"<span style='color:{d['color']}; font-size:1.3em'>●</span> "
+        f"{d['name']} ({len(d['points'])})"
+        for d in datasets
+    )
+    st.markdown(legend, unsafe_allow_html=True)
+ 
+    st.markdown(f"#### Points in <span style='color:{active['color']}'>●</span> "
+                f"{active['name']}", unsafe_allow_html=True)
+    st.caption("Double-click a number to edit it and the dot moves. Select a row "
+               "and press Delete to remove it, or type in the last row to add one.")
  
     values = [pixel_to_data(p, st.session_state.calib_pixels, axis_values,
                             log_x, log_y) for p in active["points"]]
@@ -503,7 +651,7 @@ if calibrated:
         active["version"] += 1
         st.rerun()
  
-    if filled:
+    if csv_text:
         with st.expander("Preview the CSV file"):
             st.code(csv_text, language=None)
  
