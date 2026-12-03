@@ -97,6 +97,12 @@ def reset_datasets():
     add_dataset()
  
  
+def start_over():
+    """Clear the calibration and every dataset, keeping the same image."""
+    reset_calibration()
+    reset_datasets()
+ 
+ 
 def use_log_friendly_origin(axis):
     """When a log axis is switched on, change an origin value of 0 to 1.
  
@@ -426,6 +432,39 @@ def build_csv(datasets, calib_pixels, axis_values, log_x, log_y, x_label, y_labe
     return text.getvalue()
  
  
+def progress_bar_html(done_flags):
+    """Build the HTML for the "1 Upload > 2 Calibrate > ..." progress bar.
+ 
+    Parameters
+    ----------
+    done_flags : list of bool
+        Whether each of the four steps is finished.
+ 
+    Returns
+    -------
+    str
+        HTML: finished steps get a tick, the current step is highlighted.
+    """
+    names = ["Upload", "Calibrate", "Digitize", "Export"]
+    current = done_flags.index(False) if False in done_flags else len(names)
+    parts = []
+    for number, (name, done) in enumerate(zip(names, done_flags), start=1):
+        if done:
+            style = "background:#16a34a; color:white;"
+            label = f"✓ {name}"
+        elif number - 1 == current:
+            style = "background:#2563eb; color:white;"
+            label = f"{number} · {name}"
+        else:
+            style = "border:1px solid rgba(128,128,128,0.5); opacity:0.6;"
+            label = f"{number} · {name}"
+        parts.append(f"<span style='{style} padding:4px 14px; border-radius:999px; "
+                     f"font-weight:600; font-size:0.9em; white-space:nowrap'>{label}</span>")
+    arrow = "<span style='opacity:0.4; margin:0 6px'>›</span>"
+    return ("<div style='display:flex; flex-wrap:wrap; align-items:center; gap:4px; "
+            "margin-bottom:0.5rem'>" + arrow.join(parts) + "</div>")
+ 
+ 
 # ---------- Setup ----------
 init_state()
  
@@ -434,7 +473,7 @@ st.sidebar.title("📈 Plot Digitizer")
 st.sidebar.caption("Turn a picture of a graph back into numbers.")
  
 uploaded_file = st.sidebar.file_uploader(
-    "**1 · Upload an image of a graph**",
+    "**Upload an image of a graph**",
     type=["png", "jpg", "jpeg", "gif", "tif", "tiff"],
 )
  
@@ -473,115 +512,153 @@ if uploaded_file.file_id != st.session_state.image_id:
  
 image = load_image(uploaded_file)
  
-# ---------- Sidebar: Step 2 (calibrate) ----------
-st.sidebar.divider()
+# ---------- Work out where the user is ----------
 step = next_calibration_step()
-st.sidebar.markdown("**2 · Calibrate the axes**" + (" ✅" if step is None else ""))
+datasets = st.session_state.datasets
+active = datasets[st.session_state.active]
+total_points = sum(len(d["points"]) for d in datasets)
  
-col_a, col_b = st.sidebar.columns(2)
-log_x = col_a.checkbox("Log x-axis", key="log_x", on_change=use_log_friendly_origin,
-                       args=("x",), help="Tick if the x-axis goes 1, 10, 100, ...")
-log_y = col_b.checkbox("Log y-axis", key="log_y", on_change=use_log_friendly_origin,
-                       args=("y",), help="Tick if the y-axis goes 1, 10, 100, ...")
+with st.sidebar:
+    st.divider()
+    st.button("↺ Start over with this image", use_container_width=True,
+              on_click=start_over,
+              help="Clear the calibration and all points")
+    with st.expander("❓ Help"):
+        st.markdown(
+            "- **Calibrate:** click the origin, then a tick on each axis, and "
+            "type the real values at those spots.\n"
+            "- **Log axes:** tick the box if an axis goes 1, 10, 100…\n"
+            "- **Digitize:** click along a line. Make a new dataset for each line.\n"
+            "- **Mistakes:** *Undo point*, or edit/delete rows in the table.\n"
+            "- **Precision:** zoom in with the buttons above the image."
+        )
  
-st.sidebar.caption("Real values at your three clicks (1e5 = 100000):")
-col_a, col_b = st.sidebar.columns(2)
-axis_text = {
-    "x0": col_a.text_input("Origin x", key="x0"),
-    "y0": col_b.text_input("Origin y", key="y0"),
-    "x1": col_a.text_input("x at the X tick", key="x1"),
-    "y1": col_b.text_input("y at the Y tick", key="y1"),
-}
-axis_values = {name: parse_number(text) for name, text in axis_text.items()}
+# Two columns: the image on the left, the controls on the right.
+left_col, right_col = st.columns([3, 2], gap="large")
  
-st.sidebar.button("↺ Redo calibration clicks", on_click=reset_calibration,
+# ---------- Right column: Calibration ----------
+with right_col:
+    with st.expander("**📐 Calibrate the axes**" + (" ✅" if step is None else ""),
+                     expanded=step is not None):
+        col_a, col_b = st.columns(2)
+        log_x = col_a.checkbox("Log x-axis", key="log_x",
+                               on_change=use_log_friendly_origin, args=("x",),
+                               help="Tick if the x-axis goes 1, 10, 100, ...")
+        log_y = col_b.checkbox("Log y-axis", key="log_y",
+                               on_change=use_log_friendly_origin, args=("y",),
+                               help="Tick if the y-axis goes 1, 10, 100, ...")
+ 
+        st.caption("Type the real value at each spot you click "
+                   "(scientific notation like 1e5 works):")
+        clicked = st.session_state.calib_pixels
+ 
+        def status(name):
+            """A tick if this calibration point has been clicked, else a hint."""
+            if name in clicked:
+                return "✅"
+            return "👉" if name == step else "⬜"
+ 
+        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        row[0].markdown(f"{status('origin')} **O** origin")
+        x0_text = row[1].text_input("x value", key="x0")
+        y0_text = row[2].text_input("y value", key="y0")
+        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        row[0].markdown(f"{status('x_axis')} **X** x-axis")
+        x1_text = row[1].text_input("x value", key="x1")
+        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        row[0].markdown(f"{status('y_axis')} **Y** y-axis")
+        y1_text = row[2].text_input("y value", key="y1")
+ 
+        st.button("↺ Redo the 3 calibration clicks", on_click=reset_calibration,
                   use_container_width=True)
  
+axis_values = {"x0": parse_number(x0_text), "y0": parse_number(y0_text),
+               "x1": parse_number(x1_text), "y1": parse_number(y1_text)}
 problem = None
 if step is None:
     problem = calibration_problem(st.session_state.calib_pixels, axis_values,
                                   log_x, log_y)
 calibrated = step is None and problem is None
  
-# ---------- Sidebar: Step 3 (datasets) ----------
-st.sidebar.divider()
-datasets = st.session_state.datasets
-total_points = sum(len(d["points"]) for d in datasets)
-st.sidebar.markdown("**3 · Click the data points**" + (" ✅" if total_points else ""))
+# ---------- Right column: Datasets ----------
+with right_col:
+    with st.container(border=True):
+        st.markdown("**✏️ Datasets** — one per line on the graph")
+        choice = st.selectbox(
+            "Clicks are added to",
+            options=list(range(len(datasets))),
+            index=st.session_state.active,
+            format_func=lambda i: f"{datasets[i]['name']}  ({len(datasets[i]['points'])} points)",
+        )
+        st.session_state.active = int(choice)
+        active = datasets[st.session_state.active]
+        st.text_input(
+            "Name",
+            value=active["name"],
+            key=f"name_{active['id']}",
+            on_change=rename_dataset,
+            args=(st.session_state.active,),
+        )
+        col_a, col_b, col_c = st.columns(3)
+        col_a.button("＋ New", on_click=add_dataset, use_container_width=True,
+                     help="Start a new dataset (a new line on the graph)")
+        col_b.button("↶ Undo", on_click=undo_point, use_container_width=True,
+                     disabled=not active["points"],
+                     help="Remove the last point you clicked in this dataset")
+        col_c.button("🗑", on_click=delete_dataset, use_container_width=True,
+                     help="Delete this whole dataset")
  
-choice = st.sidebar.selectbox(
-    "Adding points to",
-    options=list(range(len(datasets))),
-    index=st.session_state.active,
-    format_func=lambda i: f"{datasets[i]['name']} ({len(datasets[i]['points'])} pts)",
-)
-st.session_state.active = int(choice)
-active = datasets[st.session_state.active]
-st.sidebar.text_input(
-    "Dataset name",
-    value=active["name"],
-    key=f"name_{active['id']}",
-    on_change=rename_dataset,
-    args=(st.session_state.active,),
-)
-st.sidebar.button("＋ New dataset", on_click=add_dataset, use_container_width=True,
-                  help="Start a new dataset (a new line on the graph)")
-col_a, col_b = st.sidebar.columns(2)
-col_a.button("↶ Undo point", on_click=undo_point, use_container_width=True,
-             help="Remove the last point you clicked in this dataset")
-col_b.button("🗑 Delete", on_click=delete_dataset, use_container_width=True,
-             help="Delete this whole dataset")
- 
-# ---------- Sidebar: Step 4 (export) ----------
-st.sidebar.divider()
-st.sidebar.markdown("**4 · Name the axes and download**")
-col_a, col_b = st.sidebar.columns(2)
-x_label = col_a.text_input("X-axis name", value="x").strip() or "x"
-y_label = col_b.text_input("Y-axis name", value="y").strip() or "y"
- 
-# Only datasets that have points go into the file.
+# ---------- Right column: Export ----------
 filled = [d for d in datasets if d["points"]]
 csv_text = None
-if calibrated and filled:
-    csv_text = build_csv(filled, st.session_state.calib_pixels, axis_values,
-                         log_x, log_y, x_label, y_label)
-    st.sidebar.download_button(
-        "⬇ Download CSV",
-        data=csv_text,
-        file_name=f"{Path(uploaded_file.name).stem}_data.csv",
-        mime="text/csv",
-        type="primary",
-        use_container_width=True,
-    )
-else:
-    st.sidebar.button("⬇ Download CSV", disabled=True, use_container_width=True,
+with right_col:
+    with st.container(border=True):
+        st.markdown("**💾 Export**")
+        col_a, col_b = st.columns(2)
+        x_label = col_a.text_input("X-axis name", value="x").strip() or "x"
+        y_label = col_b.text_input("Y-axis name", value="y").strip() or "y"
+        if calibrated and filled:
+            csv_text = build_csv(filled, st.session_state.calib_pixels, axis_values,
+                                 log_x, log_y, x_label, y_label)
+            st.download_button(
+                f"⬇ Download CSV  ({len(filled)} dataset{'s' if len(filled) > 1 else ''})",
+                data=csv_text,
+                file_name=f"{Path(uploaded_file.name).stem}_data.csv",
+                mime="text/csv",
+                type="primary",
+                use_container_width=True,
+            )
+        else:
+            st.button("⬇ Download CSV", disabled=True, use_container_width=True,
                       help="Calibrate the axes and click some points first.")
  
-# ---------- Main area: header and instructions ----------
-st.markdown(f"### {uploaded_file.name}")
-st.caption(f"{image.width} × {image.height} pixels")
+# ---------- Left column: progress, instructions and the image ----------
+with left_col:
+    st.markdown(progress_bar_html([True, calibrated, total_points > 0,
+                                   csv_text is not None]),
+                unsafe_allow_html=True)
  
-if step is not None:
-    number = CALIBRATION_STEPS.index(step) + 1
-    st.info(f"**Calibration {number} of 3:** {CALIBRATION_PROMPTS[step]}", icon="🎯")
-elif problem:
-    st.error(problem, icon="⚠️")
-else:
-    st.success(f"Calibrated! Now click points on the graph to add them to "
-               f"**{active['name']}**.", icon="✅")
+    if step is not None:
+        number = CALIBRATION_STEPS.index(step) + 1
+        st.info(f"**Calibration {number} of 3:** {CALIBRATION_PROMPTS[step]}", icon="🎯")
+    elif problem:
+        st.error(problem, icon="⚠️")
+    else:
+        st.success(f"Click points on the graph to add them to **{active['name']}**.",
+                   icon="✅")
  
-# ---------- Main area: zoom controls ----------
-col_zoom, col_x, col_y = st.columns([1, 2, 2])
-zoom = col_zoom.select_slider("🔍 Zoom", options=ZOOM_LEVELS, value=1,
-                              format_func=lambda z: f"{z}×")
-pan_x = col_x.slider("↔ Move left / right", 0, 100, 50, disabled=zoom == 1)
-pan_y = col_y.slider("↕ Move up / down", 0, 100, 50, disabled=zoom == 1)
-view = zoom_view(image.size, zoom, pan_x, pan_y)
+    col_zoom, col_x, col_y = st.columns([3, 2, 2], vertical_alignment="bottom")
+    zoom = col_zoom.segmented_control("🔍 Zoom", options=ZOOM_LEVELS, default=1,
+                                      format_func=lambda z: f"{z}×", key="zoom")
+    zoom = zoom or 1  # clicking the selected button again un-selects it
+    pan_x = col_x.slider("↔ Left / right", 0, 100, 50, disabled=zoom == 1)
+    pan_y = col_y.slider("↕ Up / down", 0, 100, 50, disabled=zoom == 1)
+    view = zoom_view(image.size, zoom, pan_x, pan_y)
  
-# ---------- Main area: the clickable image ----------
-shown_image = draw_markers(image, view, st.session_state.calib_pixels, datasets)
-click = streamlit_image_coordinates(shown_image, key="plot", width="content",
-                                    cursor="crosshair")
+    shown_image = draw_markers(image, view, st.session_state.calib_pixels, datasets)
+    click = streamlit_image_coordinates(shown_image, key="plot", use_column_width=True,
+                                        cursor="crosshair")
+    st.caption(f"{uploaded_file.name} · {image.width} × {image.height} pixels")
  
 # The component keeps returning the *last* click on every rerun,
 # so we only act when it's a click we haven't handled yet.
@@ -600,58 +677,61 @@ if click is not None and click != st.session_state.last_click:
         active["version"] += 1
         st.rerun()
  
-# ---------- Main area: datasets and the editable table ----------
+# ---------- Left column: legend and the editable table ----------
 if calibrated:
-    legend = "  ·  ".join(
-        f"<span style='color:{d['color']}; font-size:1.3em'>●</span> "
-        f"{d['name']} ({len(d['points'])})"
-        for d in datasets
-    )
-    st.markdown(legend, unsafe_allow_html=True)
+    with left_col:
+        legend = "  ·  ".join(
+            f"<span style='color:{d['color']}; font-size:1.3em'>●</span> "
+            f"{d['name']} ({len(d['points'])})"
+            for d in datasets
+        )
+        st.markdown(legend, unsafe_allow_html=True)
  
-    st.markdown(f"#### Points in <span style='color:{active['color']}'>●</span> "
-                f"{active['name']}", unsafe_allow_html=True)
-    st.caption("Double-click a number to edit it and the dot moves. Select a row "
-               "and press Delete to remove it, or type in the last row to add one.")
+        st.markdown(f"#### Points in <span style='color:{active['color']}'>●</span> "
+                    f"{active['name']}", unsafe_allow_html=True)
+        st.caption("Double-click a number to edit it and the dot moves. Select a row "
+                   "and press Delete to remove it, or type in the last row to add one.")
  
-    values = [pixel_to_data(p, st.session_state.calib_pixels, axis_values,
-                            log_x, log_y) for p in active["points"]]
-    table = pd.DataFrame(values, columns=["x", "y"])
+        values = [pixel_to_data(p, st.session_state.calib_pixels, axis_values,
+                                log_x, log_y) for p in active["points"]]
+        table = pd.DataFrame(values, columns=["x", "y"])
  
-    edited = st.data_editor(
-        table,
-        num_rows="dynamic",  # lets the user add and delete rows
-        hide_index=True,
-        use_container_width=True,
-        column_config={
-            "x": st.column_config.NumberColumn(x_label, format="%.6g"),
-            "y": st.column_config.NumberColumn(y_label, format="%.6g"),
-        },
-        # A new key whenever the points change makes the table start fresh.
-        key=f"editor_{active['id']}_{active['version']}",
-    )
+        edited = st.data_editor(
+            table,
+            num_rows="dynamic",  # lets the user add and delete rows
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "x": st.column_config.NumberColumn(x_label, format="%.6g"),
+                "y": st.column_config.NumberColumn(y_label, format="%.6g"),
+            },
+            # A new key whenever the points change makes the table start fresh.
+            key=f"editor_{active['id']}_{active['version']}",
+        )
  
-    # Ignore rows that are completely empty (e.g. an extra row the user
-    # added but never typed in), then only act once every remaining row is
-    # filled in and something actually changed.
-    edited = edited.dropna(how="all")
-    complete = not edited.isna().any().any()
-    changed = len(edited) != len(table) or not np.allclose(
-        edited.to_numpy(dtype=float), table.to_numpy(dtype=float))
-    bad_log = (log_x and (edited["x"] <= 0).any()) or (log_y and (edited["y"] <= 0).any())
+        # Ignore rows that are completely empty (e.g. an extra row the user
+        # added but never typed in), then only act once every remaining row is
+        # filled in and something actually changed.
+        edited = edited.dropna(how="all")
+        complete = not edited.isna().any().any()
+        changed = len(edited) != len(table) or not np.allclose(
+            edited.to_numpy(dtype=float), table.to_numpy(dtype=float))
+        bad_log = ((log_x and (edited["x"] <= 0).any())
+                   or (log_y and (edited["y"] <= 0).any()))
  
-    if complete and changed and bad_log:
-        st.warning("Values on a log axis must be greater than 0.")
-    elif complete and changed:
-        active["points"] = [
-            data_to_pixel(row.x, row.y, st.session_state.calib_pixels,
-                          axis_values, log_x, log_y)
-            for row in edited.itertuples()
-        ]
-        active["version"] += 1
-        st.rerun()
+        if complete and changed and bad_log:
+            st.warning("Values on a log axis must be greater than 0.")
+        elif complete and changed:
+            active["points"] = [
+                data_to_pixel(row.x, row.y, st.session_state.calib_pixels,
+                              axis_values, log_x, log_y)
+                for row in edited.itertuples()
+            ]
+            active["version"] += 1
+            st.rerun()
  
     if csv_text:
-        with st.expander("Preview the CSV file"):
-            st.code(csv_text, language=None)
+        with right_col:
+            with st.expander("👀 Preview the CSV file"):
+                st.code(csv_text, language=None)
  
