@@ -99,6 +99,15 @@ def reset_datasets():
     add_dataset()
  
  
+def forget_calibration_point(name):
+    """Remove one calibration click so the user can click it again.
+ 
+    ``next_calibration_step`` always asks for the first missing point,
+    so the next click on the image replaces exactly this one.
+    """
+    st.session_state.calib_pixels.pop(name, None)
+ 
+ 
 def start_over():
     """Clear the calibration and every dataset, keeping the same image."""
     reset_calibration()
@@ -560,18 +569,27 @@ with right_col:
                 return "✅"
             return "👉" if name == step else "⬜"
  
-        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        def redo_button(column, name):
+            """A small ↺ button that forgets just this one calibration click."""
+            column.button("↺", key=f"redo_{name}", use_container_width=True, on_click=forget_calibration_point,
+                          args=(name,), disabled=name not in clicked,
+                          help="Redo just this click")
+ 
+        row = st.columns([4, 4, 4, 3], vertical_alignment="bottom")
         row[0].markdown(f"{status('origin')} **O** origin")
         x0_text = row[1].text_input("x value", key="x0")
         y0_text = row[2].text_input("y value", key="y0")
-        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        redo_button(row[3], "origin")
+        row = st.columns([4, 4, 4, 3], vertical_alignment="bottom")
         row[0].markdown(f"{status('x_axis')} **X** x-axis")
         x1_text = row[1].text_input("x value", key="x1")
-        row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        redo_button(row[3], "x_axis")
+        row = st.columns([4, 4, 4, 3], vertical_alignment="bottom")
         row[0].markdown(f"{status('y_axis')} **Y** y-axis")
         y1_text = row[2].text_input("y value", key="y1")
+        redo_button(row[3], "y_axis")
  
-        st.button("↺ Redo the 3 calibration clicks", on_click=reset_calibration,
+        st.button("↺ Redo all 3 calibration clicks", on_click=reset_calibration,
                   use_container_width=True)
  
 axis_values = {"x0": parse_number(x0_text), "y0": parse_number(y0_text),
