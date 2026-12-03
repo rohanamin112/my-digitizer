@@ -77,6 +77,8 @@ def init_state():
         "active": 0,           # index of the dataset that clicks go into
         # Text in the calibration boxes (text, so "1e5" can be typed):
         "x0": "0", "y0": "0", "x1": "10", "y1": "10",
+        "pan_x": 50, "pan_y": 50,  # position of the zoom window (0-100)
+        "pan_request": None,       # a drag that should move the zoom window
     }
     for name, value in defaults.items():
         if name not in st.session_state:
@@ -651,31 +653,57 @@ with left_col:
     zoom = col_zoom.segmented_control("🔍 Zoom", options=ZOOM_LEVELS, default=1,
                                       format_func=lambda z: f"{z}×", key="zoom")
     zoom = zoom or 1  # clicking the selected button again un-selects it
-    pan_x = col_x.slider("↔ Left / right", 0, 100, 50, disabled=zoom == 1)
-    pan_y = col_y.slider("↕ Up / down", 0, 100, 50, disabled=zoom == 1)
+    # A drag on the image (handled further down) asks to move the window.
+    # Widget values can only be changed *before* the widget is drawn,
+    # so we apply that request here, just before the sliders.
+    if st.session_state.pan_request is not None:
+        st.session_state.pan_x, st.session_state.pan_y = st.session_state.pan_request
+        st.session_state.pan_request = None
+    pan_x = col_x.slider("↔ Left / right", 0, 100, key="pan_x", disabled=zoom == 1)
+    pan_y = col_y.slider("↕ Up / down", 0, 100, key="pan_y", disabled=zoom == 1)
     view = zoom_view(image.size, zoom, pan_x, pan_y)
  
     shown_image = draw_markers(image, view, st.session_state.calib_pixels, datasets)
+    # click_and_drag=True reports where the mouse went down (x1, y1) and
+    # where it came back up (x2, y2), so we can tell clicks from drags.
     click = streamlit_image_coordinates(shown_image, key="plot", use_column_width=True,
-                                        cursor="crosshair")
+                                        cursor="crosshair", click_and_drag=True)
+    if zoom > 1:
+        st.caption("💡 Drag the image to move around while zoomed in.")
     st.caption(f"{uploaded_file.name} · {image.width} × {image.height} pixels")
  
 # The component keeps returning the *last* click on every rerun,
 # so we only act when it's a click we haven't handled yet.
 if click is not None and click != st.session_state.last_click:
     st.session_state.last_click = click
-    # Undo the screen shrinking and the zoom to get full-image pixels.
     left, top, view_w, view_h = view
-    point = (left + click["x"] * view_w / click["width"],
-             top + click["y"] * view_h / click["height"])
+    # How far the mouse moved between pressing and releasing (screen pixels).
+    drag_x = click["x2"] - click["x1"]
+    drag_y = click["y2"] - click["y1"]
  
-    if step is not None:
-        st.session_state.calib_pixels[step] = point
-        st.rerun()  # run again right away so the new marker appears
-    elif calibrated:
-        active["points"].append(point)
-        active["version"] += 1
-        st.rerun()
+    if abs(drag_x) > 5 or abs(drag_y) > 5:
+        # A drag: move the zoom window the opposite way, like dragging a map.
+        if zoom > 1:
+            move_x = -drag_x * view_w / click["width"]    # in image pixels
+            move_y = -drag_y * view_h / click["height"]
+            new_left = min(max(left + move_x, 0), image.width - view_w)
+            new_top = min(max(top + move_y, 0), image.height - view_h)
+            st.session_state.pan_request = (
+                round(100 * new_left / (image.width - view_w)),
+                round(100 * new_top / (image.height - view_h)),
+            )
+            st.rerun()
+    else:
+        # A click: undo the screen shrinking and the zoom to get image pixels.
+        point = (left + click["x1"] * view_w / click["width"],
+                 top + click["y1"] * view_h / click["height"])
+        if step is not None:
+            st.session_state.calib_pixels[step] = point
+            st.rerun()  # run again right away so the new marker appears
+        elif calibrated:
+            active["points"].append(point)
+            active["version"] += 1
+            st.rerun()
  
 # ---------- Left column: legend and the editable table ----------
 if calibrated:
