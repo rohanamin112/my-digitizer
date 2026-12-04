@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 from streamlit_image_coordinates import streamlit_image_coordinates
  
 st.set_page_config(page_title="Plot Digitizer", page_icon="📈", layout="wide")
@@ -77,6 +77,9 @@ def init_state():
         "active": 0,           # index of the dataset that clicks go into
         # Text in the calibration boxes (text, so "1e5" can be typed):
         "x0": "0", "y0": "0", "x1": "10", "y1": "10",
+        "x_label": "x", "y_label": "y",  # axis names for the CSV
+        "import_message": None,          # result of the last CSV import
+        "import_count": 0,               # gives the CSV box a fresh key each time
         "pan_x": 50, "pan_y": 50,  # position of the zoom window (0-100)
         "pan_request": None,       # a drag that should move the zoom window
     }
@@ -139,13 +142,19 @@ def parse_number(text):
     return value if np.isfinite(value) else None
  
  
-def add_dataset():
-    """Create a new, empty dataset with the next colour and select it."""
+def add_dataset(name=None):
+    """Create a new, empty dataset with the next colour and select it.
+ 
+    Parameters
+    ----------
+    name : str, optional
+        The dataset's name. If not given, it is called "Dataset <number>".
+    """
     new_id = st.session_state.next_id
     st.session_state.next_id += 1
     st.session_state.datasets.append({
         "id": new_id,
-        "name": f"Dataset {new_id}",
+        "name": name or f"Dataset {new_id}",
         "color": DATASET_COLORS[(new_id - 1) % len(DATASET_COLORS)],
         "points": [],  # pixel positions (column, row) of each click
         "version": 0,  # goes up by 1 every time the points change
@@ -443,6 +452,130 @@ def build_csv(datasets, calib_pixels, axis_values, log_x, log_y, x_label, y_labe
     return text.getvalue()
  
  
+def parse_csv_datasets(text):
+    """Read a CSV laid out like this app's export (two columns per dataset).
+ 
+    Also accepts simpler files: a single header row of axis names, or no
+    header at all, as long as the numbers come in x, y column pairs.
+ 
+    Parameters
+    ----------
+    text : str
+        The contents of the CSV file.
+ 
+    Returns
+    -------
+    tuple
+        (names, x_label, y_label, columns) where ``names`` has one name per
+        dataset (or None) and ``columns`` is a list of [(x, y), ...] lists.
+ 
+    Raises
+    ------
+    ValueError
+        If the file doesn't contain x, y number pairs.
+    """
+    rows = [row for row in csv.reader(io.StringIO(text)) if any(c.strip() for c in row)]
+ 
+    def is_number_row(row):
+        """True if every non-empty cell in the row is a number."""
+        cells = [c.strip() for c in row if c.strip()]
+        return bool(cells) and all(parse_number(c) is not None for c in cells)
+ 
+    # Header rows are the ones before the first row of numbers.
+    first_data = next((i for i, row in enumerate(rows) if is_number_row(row)), None)
+    if first_data is None:
+        raise ValueError("I couldn't find any numbers in that file.")
+    headers, data = rows[:first_data], rows[first_data:]
+ 
+    width = max(len(row) for row in data)
+    if width < 2:
+        raise ValueError("Each dataset needs two columns: x and y.")
+    n_datasets = width // 2
+ 
+    names = [None] * n_datasets
+    x_label = y_label = None
+    if len(headers) >= 2:      # app format: names row, then axis-labels row
+        names = [headers[0][2 * j].strip() if 2 * j < len(headers[0]) else None
+                 for j in range(n_datasets)]
+    if headers:                # the last header row holds the axis labels
+        labels = headers[-1]
+        x_label = labels[0].strip() if len(labels) > 0 else None
+        y_label = labels[1].strip() if len(labels) > 1 else None
+ 
+    columns = []
+    for j in range(n_datasets):
+        points = []
+        for row in data:
+            cells = row[2 * j:2 * j + 2]
+            if len(cells) == 2:
+                x, y = parse_number(cells[0]), parse_number(cells[1])
+                if x is not None and y is not None:
+                    points.append((x, y))
+        columns.append(points)
+    return names, x_label, y_label, columns
+ 
+ 
+def import_csv(key):
+    """Add the datasets from the uploaded CSV file to the image.
+ 
+    Runs as a callback (before the script reruns), so it reads everything
+    it needs straight from ``st.session_state``.
+ 
+    Parameters
+    ----------
+    key : str
+        The key of the file-upload box the CSV came from.
+    """
+    state = st.session_state
+    uploaded = state[key]
+    if uploaded is None:
+        return
+    # Changing the key empties the upload box, so the same file can be
+    # uploaded again later and isn't imported twice by accident.
+    state.import_count += 1
+    axis_values = {k: parse_number(state[k]) for k in ("x0", "y0", "x1", "y1")}
+    log_x, log_y = state.get("log_x", False), state.get("log_y", False)
+    if next_calibration_step() is not None or calibration_problem(
+            state.calib_pixels, axis_values, log_x, log_y):
+        state.import_message = ("error", "Calibrate the axes first, so the app "
+                                         "knows where the numbers go on the image.")
+        return
+ 
+    try:
+        text = uploaded.getvalue().decode("utf-8-sig")  # -sig skips Excel's BOM
+        names, x_label, y_label, columns = parse_csv_datasets(text)
+    except (ValueError, UnicodeDecodeError) as error:
+        state.import_message = ("error", f"Couldn't read that CSV: {error}")
+        return
+ 
+    # A brand-new, still-empty "Dataset 1" isn't worth keeping.
+    if len(state.datasets) == 1 and not state.datasets[0]["points"]:
+        state.datasets = []
+ 
+    added = skipped = 0
+    for name, points in zip(names, columns):
+        add_dataset(name)
+        dataset = state.datasets[-1]
+        for x, y in points:
+            if (log_x and x <= 0) or (log_y and y <= 0):
+                skipped += 1  # can't place 0 or negatives on a log axis
+                continue
+            dataset["points"].append(
+                data_to_pixel(x, y, state.calib_pixels, axis_values, log_x, log_y))
+            added += 1
+    if not state.datasets:
+        add_dataset()
+    if x_label:
+        state.x_label = x_label
+    if y_label:
+        state.y_label = y_label
+ 
+    message = f"Imported {added} points in {len(columns)} dataset(s)."
+    if skipped:
+        message += f" Skipped {skipped} that can't go on a log axis."
+    state.import_message = ("success", message)
+ 
+ 
 def progress_bar_html(done_flags):
     """Build the HTML for the "1 Upload > 2 Calibrate > ..." progress bar.
  
@@ -531,6 +664,8 @@ total_points = sum(len(d["points"]) for d in datasets)
  
 with st.sidebar:
     st.divider()
+    dim_image = st.toggle("🌙 Dim the image", help="Make bright white plots "
+                          "easier on the eyes. Doesn't change your data.")
     st.button("↺ Start over with this image", use_container_width=True,
               on_click=start_over,
               help="Clear the calibration and all points")
@@ -628,6 +763,18 @@ with right_col:
         col_c.button("🗑", on_click=delete_dataset, use_container_width=True,
                      help="Delete this whole dataset")
  
+        with st.expander("📂 Import points from a CSV"):
+            st.caption("Load a CSV (for example one exported by this app) and "
+                       "show its points on this image. Calibrate first.")
+            upload_key = f"csv_import_{st.session_state.import_count}"
+            st.file_uploader("CSV file", type=["csv"], key=upload_key,
+                             on_change=import_csv, args=(upload_key,),
+                             label_visibility="collapsed")
+        if st.session_state.import_message:
+            kind, text = st.session_state.import_message
+            (st.success if kind == "success" else st.error)(text)
+            st.session_state.import_message = None  # show it only once
+ 
 # ---------- Right column: Export ----------
 filled = [d for d in datasets if d["points"]]
 csv_text = None
@@ -635,8 +782,8 @@ with right_col:
     with st.container(border=True):
         st.markdown("**💾 Export**")
         col_a, col_b = st.columns(2)
-        x_label = col_a.text_input("X-axis name", value="x").strip() or "x"
-        y_label = col_b.text_input("Y-axis name", value="y").strip() or "y"
+        x_label = col_a.text_input("X-axis name", key="x_label").strip() or "x"
+        y_label = col_b.text_input("Y-axis name", key="y_label").strip() or "y"
         if calibrated and filled:
             csv_text = build_csv(filled, st.session_state.calib_pixels, axis_values,
                                  log_x, log_y, x_label, y_label)
@@ -682,6 +829,8 @@ with left_col:
     view = zoom_view(image.size, zoom, pan_x, pan_y)
  
     shown_image = draw_markers(image, view, st.session_state.calib_pixels, datasets)
+    if dim_image:
+        shown_image = ImageEnhance.Brightness(shown_image).enhance(0.7)
     # click_and_drag=True reports where the mouse went down (x1, y1) and
     # where it came back up (x2, y2), so we can tell clicks from drags.
     click = streamlit_image_coordinates(shown_image, key="plot", use_column_width=True,
