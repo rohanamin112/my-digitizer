@@ -576,6 +576,68 @@ def import_csv(key):
     state.import_message = ("success", message)
  
  
+def show_how_to_use():
+    """Draw the "How to use" guide (one fold-out section per topic)."""
+    with st.expander("🚀 Basic setup", expanded=True):
+        st.markdown(
+            "1. **Upload** a picture of a graph in the *Image* tab.\n"
+            "2. **Calibrate:** click 3 spots on the image when asked: the "
+            "**origin** (O), a labelled tick on the **x-axis** (X) and a "
+            "labelled tick on the **y-axis** (Y).\n"
+            "3. In the *Calibrate* panel, **type the number printed** at each "
+            "of those spots.\n"
+            "4. **Digitize:** click along a line. Use **＋ New** for each "
+            "extra line.\n"
+            "5. **Export:** name the axes and press **Download CSV**."
+        )
+        st.caption("Pick X and Y ticks far from the origin: the further "
+                   "apart, the more accurate the results.")
+ 
+    with st.expander("📈 Log and semi-log graphs"):
+        st.markdown(
+            "On a **log axis** the labels jump by multiples, like "
+            "1, 10, 100, 1000 (often written 10⁰, 10¹, 10², 10³).\n\n"
+            "1. Tick **Log x-axis** and/or **Log y-axis**, whichever axis "
+            "has those jumps. A *semi-log* graph has only one.\n"
+            "2. Type the **number printed at the tick you click**, not its "
+            "position. If you click the tick labelled **10⁵**, type "
+            "**1e5** (or 100000), not 5 or 10.\n"
+            "3. A log axis can't contain **0 or negatives**, since log(0) "
+            "doesn't exist. Its origin is usually **1** (or 0.1, 0.01…).\n\n"
+            "**Example:** y-axis from 10⁰ to 10⁵. Origin y = **1**, "
+            "Y tick (top label) = **1e5**, and tick Log y-axis."
+        )
+        st.caption("Shortcut: 1e3 = 1000, 1e-2 = 0.01, 2.5e4 = 25000.")
+ 
+    with st.expander("🔍 Zoom and moving around"):
+        st.markdown(
+            "- Pick **1.5× to 4×** above the image for precise clicks.\n"
+            "- **Drag the image** (hold the left button) to move around while "
+            "zoomed, or use the ↔ / ↕ sliders.\n"
+            "- Use the **left** mouse button only: a right-click also "
+            "counts as a click."
+        )
+ 
+    with st.expander("🩹 Fixing mistakes"):
+        st.markdown(
+            "- **Wrong calibration click:** press ↺ next to that point "
+            "and click it again. Your data points update automatically.\n"
+            "- **Wrong data point:** **↶ Undo**, or edit/delete its row in "
+            "the table under the image.\n"
+            "- **Wrong values?** Check the numbers typed in the Calibrate "
+            "panel and the Log boxes first.\n"
+            "- **Start over** clears everything for the current image."
+        )
+ 
+    with st.expander("📂 CSV files"):
+        st.markdown(
+            "- **Export:** row 1 holds dataset names, row 2 axis names, then "
+            "x, y pairs (two columns per dataset).\n"
+            "- **Import:** calibrate first, then use *Import points from a "
+            "CSV* in the Datasets panel to put a saved file back on the image."
+        )
+ 
+ 
 def progress_bar_html(done_flags):
     """Build the HTML for the "1 Upload > 2 Calibrate > ..." progress bar.
  
@@ -615,8 +677,12 @@ init_state()
 # ---------- Sidebar: Step 1 (upload) ----------
 st.sidebar.title("📈 Plot Digitizer")
 st.sidebar.caption("Turn a picture of a graph back into numbers.")
+image_tab, help_tab = st.sidebar.tabs(["🖼️ Image", "📖 How to use"])
  
-uploaded_file = st.sidebar.file_uploader(
+with help_tab:
+    show_how_to_use()
+ 
+uploaded_file = image_tab.file_uploader(
     "**Upload an image of a graph**",
     type=["png", "jpg", "jpeg", "gif", "tif", "tiff"],
 )
@@ -644,8 +710,8 @@ if uploaded_file is None:
         with column.container(border=True):
             st.markdown(f"**{title}**")
             st.caption(text)
-    st.caption("💡 Tip: use the zoom controls above the image to click "
-               "points more precisely.")
+    st.caption("💡 Tip: the **📖 How to use** tab in the sidebar explains "
+               "each step, including log graphs.")
     st.stop()
  
 # A different file means the old calibration and points no longer apply.
@@ -662,22 +728,13 @@ datasets = st.session_state.datasets
 active = datasets[st.session_state.active]
 total_points = sum(len(d["points"]) for d in datasets)
  
-with st.sidebar:
-    st.divider()
+with image_tab:
     dim_image = st.toggle("🌙 Dim the image", help="Make bright white plots "
                           "easier on the eyes. Doesn't change your data.")
     st.button("↺ Start over with this image", use_container_width=True,
               on_click=start_over,
               help="Clear the calibration and all points")
-    with st.expander("❓ Help"):
-        st.markdown(
-            "- **Calibrate:** click the origin, then a tick on each axis, and "
-            "type the real values at those spots.\n"
-            "- **Log axes:** tick the box if an axis goes 1, 10, 100…\n"
-            "- **Digitize:** click along a line. Make a new dataset for each line.\n"
-            "- **Mistakes:** *Undo point*, or edit/delete rows in the table.\n"
-            "- **Precision:** zoom in with the buttons above the image."
-        )
+    st.caption("New here? Open the **📖 How to use** tab above.")
  
 # Two columns: the image on the left, the controls on the right.
 left_col, right_col = st.columns([3, 2], gap="large")
@@ -696,6 +753,9 @@ with right_col:
  
         st.caption("Type the real value at each spot you click "
                    "(scientific notation like 1e5 works):")
+        if log_x or log_y:
+            st.info("**Log axis:** type the number printed at the tick, e.g. "
+                    "**1e5** for 10⁵, never 0. See 📖 *How to use*.", icon="📈")
         clicked = st.session_state.calib_pixels
  
         def status(name):
